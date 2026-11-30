@@ -1,5 +1,5 @@
 """Voice for the Al Asayel chatbot: speech-to-text (Groq Whisper) and Qatari text-to-speech (Microsoft ar-QA neural voices)."""
-import asyncio, hashlib, io, os, re, wave
+import asyncio, hashlib, io, os, re, time, wave
 from collections import OrderedDict
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
@@ -14,6 +14,8 @@ TTS_KEY = os.getenv("GROQ_TTS_KEY", "").strip() or GROQ_KEY  # optional separate
 ORPHEUS_MODEL = os.getenv("ORPHEUS_MODEL", "canopylabs/orpheus-arabic-saudi")
 ORPHEUS_VOICES = {"female": os.getenv("ORPHEUS_VOICE_F", "lulwa"), "male": os.getenv("ORPHEUS_VOICE_M", "fahad")}
 TTS_ENGINE = os.getenv("TTS_ENGINE", "orpheus").lower()  # orpheus (Groq, human-like) | edge
+ORPHEUS_MAX_CHUNKS = int(os.getenv("ORPHEUS_MAX_CHUNKS", "2"))  # longer replies go straight to Edge to save the free quota
+_orph_block_until = 0.0  # after a 429 (rate/daily limit) skip Orpheus for a while so replies stay fast
 MAX_AUDIO = 8 * 1024 * 1024
 _cache: "OrderedDict[str, bytes]" = OrderedDict()
 _dialect_cache: "OrderedDict[str, str]" = OrderedDict()
@@ -82,12 +84,21 @@ def _orpheus_one(piece: str, voice: str) -> bytes:
     r = httpx.post("https://api.groq.com/openai/v1/audio/speech", timeout=20,
                    headers={"Authorization": "Bearer " + TTS_KEY},
                    json={"model": ORPHEUS_MODEL, "voice": voice, "input": piece, "response_format": "wav"})
+    if r.status_code == 429:
+        global _orph_block_until
+        try:
+            wait = float(r.headers.get("retry-after", "60"))
+        except ValueError:
+            wait = 60.0
+        _orph_block_until = time.time() + min(max(wait, 30.0), 3600.0)
     if r.status_code != 200:
         raise RuntimeError("orpheus %s %s" % (r.status_code, r.text[:200]))
     return r.content
 
 async def _orpheus(text: str, voice: str) -> bytes:
     pieces = _chunks(text)
+    if len(pieces) > ORPHEUS_MAX_CHUNKS:
+        raise RuntimeError("too long for orpheus quota, using edge")
     wavs = await asyncio.gather(*[asyncio.to_thread(_orpheus_one, p, voice) for p in pieces])
     if len(wavs) == 1:
         return wavs[0]
@@ -116,7 +127,7 @@ async def tts(p: TTSPayload):
     ar = bool(re.search(r"[\u0600-\u06FF]", text))
     g = "male" if p.gender == "male" else "female"
     voice = (VOICES if ar else EN_VOICES)[g]
-    use_orpheus = ar and TTS_ENGINE == "orpheus" and bool(TTS_KEY)
+    use_orpheus = ar and TTS_ENGINE == "orpheus" and bool(TTS_KEY) and time.time() >= _orph_block_until
     mime = "audio/mpeg"
     if ar and p.dialect:
         text = await asyncio.to_thread(_dialectize, text)
