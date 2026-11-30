@@ -16,4 +16,3 @@ def trim(d):
     return bytes(hd) + pcm
 def fish(text, g):
     return trim(f.fish(text, g))
-  
