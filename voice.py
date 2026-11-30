@@ -1,5 +1,5 @@
 """Voice for the Al Asayel chatbot: speech-to-text (Groq Whisper) and Qatari text-to-speech (Microsoft ar-QA neural voices)."""
-import asyncio, hashlib, io, os, re
+import asyncio, hashlib, io, os, re, wave
 from collections import OrderedDict
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
@@ -10,6 +10,9 @@ GROQ_KEY = next((os.getenv(k, "").strip() for k in ("GROQ_API_KEY", "GROQ_KEY", 
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3")
 VOICES = {"female": "ar-QA-AmalNeural", "male": "ar-QA-MoazNeural"}
 EN_VOICES = {"female": "en-GB-SoniaNeural", "male": "en-GB-RyanNeural"}
+ORPHEUS_MODEL = os.getenv("ORPHEUS_MODEL", "canopylabs/orpheus-arabic-saudi")
+ORPHEUS_VOICES = {"female": os.getenv("ORPHEUS_VOICE_F", "lulwa"), "male": os.getenv("ORPHEUS_VOICE_M", "fahad")}
+TTS_ENGINE = os.getenv("TTS_ENGINE", "orpheus").lower()  # orpheus (Groq, human-like) | edge
 MAX_AUDIO = 8 * 1024 * 1024
 _cache: "OrderedDict[str, bytes]" = OrderedDict()
 _dialect_cache: "OrderedDict[str, str]" = OrderedDict()
@@ -55,6 +58,47 @@ class TTSPayload(BaseModel):
     gender: str = "female"
     dialect: bool = True
 
+def _chunks(text: str, limit: int = 180):
+    parts = [p.strip() for p in re.split(r"(?<=[.!?؟،,;؛])\s+", text) if p.strip()]
+    out, cur = [], ""
+    for p in parts:
+        if cur and len(cur) + len(p) + 1 > limit:
+            out.append(cur); cur = p
+        else:
+            cur = (cur + " " + p).strip()
+    if cur:
+        out.append(cur)
+    final = []
+    for c in out:
+        while len(c) > limit + 40:
+            cut = c.rfind(" ", 0, limit) or limit
+            final.append(c[:cut]); c = c[cut:].strip()
+        final.append(c)
+    return final[:6]
+
+def _orpheus_one(piece: str, voice: str) -> bytes:
+    import httpx
+    r = httpx.post("https://api.groq.com/openai/v1/audio/speech", timeout=20,
+                   headers={"Authorization": "Bearer " + GROQ_KEY},
+                   json={"model": ORPHEUS_MODEL, "voice": voice, "input": piece, "response_format": "wav"})
+    if r.status_code != 200:
+        raise RuntimeError("orpheus %s %s" % (r.status_code, r.text[:200]))
+    return r.content
+
+async def _orpheus(text: str, voice: str) -> bytes:
+    pieces = _chunks(text)
+    wavs = await asyncio.gather(*[asyncio.to_thread(_orpheus_one, p, voice) for p in pieces])
+    if len(wavs) == 1:
+        return wavs[0]
+    out = io.BytesIO(); w = None
+    for b in wavs:
+        with wave.open(io.BytesIO(b)) as r:
+            if w is None:
+                w = wave.open(out, "wb"); w.setparams(r.getparams())
+            w.writeframes(r.readframes(r.getnframes()))
+    w.close()
+    return out.getvalue()
+
 async def _synth(text: str, voice: str) -> bytes:
     import edge_tts
     buf = bytearray()
@@ -71,23 +115,34 @@ async def tts(p: TTSPayload):
     ar = bool(re.search(r"[\u0600-\u06FF]", text))
     g = "male" if p.gender == "male" else "female"
     voice = (VOICES if ar else EN_VOICES)[g]
+    use_orpheus = ar and TTS_ENGINE == "orpheus" and bool(GROQ_KEY)
+    mime = "audio/mpeg"
     if ar and p.dialect:
         text = await asyncio.to_thread(_dialectize, text)
-    key = voice + "|" + hashlib.sha1(text.encode()).hexdigest()
+    key = ("o" if use_orpheus else "e") + voice + "|" + hashlib.sha1(text.encode()).hexdigest()
     if key in _cache:
-        audio = _cache[key]
+        audio, mime = _cache[key]
     else:
-        try:
-            audio = await asyncio.wait_for(_synth(text, voice), timeout=25)
-        except Exception as e:
-            print("[voice] tts error:", repr(e)[:300], flush=True)
-            return JSONResponse({"error": "tts_unavailable"}, status_code=503)
+        audio = b""
+        if use_orpheus:
+            try:
+                audio = await asyncio.wait_for(_orpheus(text, ORPHEUS_VOICES[g]), timeout=20)
+            except Exception as e:
+                print("[voice] orpheus failed, edge fallback:", repr(e)[:300], flush=True)
+                use_orpheus = False
+        if not audio:
+            try:
+                audio = await asyncio.wait_for(_synth(text, voice), timeout=25)
+            except Exception as e:
+                print("[voice] tts error:", repr(e)[:300], flush=True)
+                return JSONResponse({"error": "tts_unavailable"}, status_code=503)
         if not audio:
             return JSONResponse({"error": "tts_empty"}, status_code=503)
-        _cache[key] = audio
+        mime = "audio/wav" if use_orpheus else "audio/mpeg"
+        _cache[key] = (audio, mime)
         while len(_cache) > 60:
             _cache.popitem(last=False)
-    return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store", "X-Spoken-Text": "1", "Access-Control-Expose-Headers": "X-Voice"} | {"X-Voice": voice})
+    return Response(audio, media_type=mime, headers={"Cache-Control": "no-store", "X-Spoken-Text": "1", "Access-Control-Expose-Headers": "X-Voice"} | {"X-Voice": ("orpheus-" + ORPHEUS_VOICES[g]) if use_orpheus else voice})
 
 @router.post("/api/stt")
 async def stt(request: Request):
