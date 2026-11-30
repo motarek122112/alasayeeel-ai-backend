@@ -10,6 +10,7 @@ GROQ_KEY = next((os.getenv(k, "").strip() for k in ("GROQ_API_KEY", "GROQ_KEY", 
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3")
 VOICES = {"female": "ar-QA-AmalNeural", "male": "ar-QA-MoazNeural"}
 EN_VOICES = {"female": "en-GB-SoniaNeural", "male": "en-GB-RyanNeural"}
+TTS_KEY = os.getenv("GROQ_TTS_KEY", "").strip() or GROQ_KEY  # optional separate Groq key (org that accepted the Orpheus terms)
 ORPHEUS_MODEL = os.getenv("ORPHEUS_MODEL", "canopylabs/orpheus-arabic-saudi")
 ORPHEUS_VOICES = {"female": os.getenv("ORPHEUS_VOICE_F", "lulwa"), "male": os.getenv("ORPHEUS_VOICE_M", "fahad")}
 TTS_ENGINE = os.getenv("TTS_ENGINE", "orpheus").lower()  # orpheus (Groq, human-like) | edge
@@ -79,7 +80,7 @@ def _chunks(text: str, limit: int = 180):
 def _orpheus_one(piece: str, voice: str) -> bytes:
     import httpx
     r = httpx.post("https://api.groq.com/openai/v1/audio/speech", timeout=20,
-                   headers={"Authorization": "Bearer " + GROQ_KEY},
+                   headers={"Authorization": "Bearer " + TTS_KEY},
                    json={"model": ORPHEUS_MODEL, "voice": voice, "input": piece, "response_format": "wav"})
     if r.status_code != 200:
         raise RuntimeError("orpheus %s %s" % (r.status_code, r.text[:200]))
@@ -115,7 +116,7 @@ async def tts(p: TTSPayload):
     ar = bool(re.search(r"[\u0600-\u06FF]", text))
     g = "male" if p.gender == "male" else "female"
     voice = (VOICES if ar else EN_VOICES)[g]
-    use_orpheus = ar and TTS_ENGINE == "orpheus" and bool(GROQ_KEY)
+    use_orpheus = ar and TTS_ENGINE == "orpheus" and bool(TTS_KEY)
     mime = "audio/mpeg"
     if ar and p.dialect:
         text = await asyncio.to_thread(_dialectize, text)
