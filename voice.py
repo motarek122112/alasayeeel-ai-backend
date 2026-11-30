@@ -20,6 +20,7 @@ MAX_AUDIO = 8 * 1024 * 1024
 _cache: "OrderedDict[str, bytes]" = OrderedDict()
 _dialect_cache: "OrderedDict[str, str]" = OrderedDict()
 
+HALLUCINATIONS = {"thank you", "thanks", "thanks for watching", "thank you for watching", "bye", "you", "i need some coffee", "hello im with you", "hello this is mike", "شكرا", "شكرا لك", "شكرا للمشاهدة", "شكرا لمشاهدتكم", "شكرا على المشاهدة", "اشترك في القناة", "لا تنسى الاشتراك", "ترجمة نانسي قنقر", "ترجمة", "اشتركوا في القناة", "الى اللقاء", "الى اللقاء في الحلقة القادمة", "صمت", "موسيقى"}
 STT_PROMPT = "محادثة باللهجة القطرية والخليجية مع متجر الأصايل: بوكسات هدايا، أكواب مطبوعة بالاسم، توزيعات، أكريليك، طلب، سعر، توصيل."
 DIALECT_SYS = (
     "حوّل النص التالي إلى لهجة قطرية خليجية طبيعية مناسبة للنطق بصوت عالٍ، بنفس المعنى تماماً. "
@@ -172,15 +173,36 @@ async def stt(request: Request):
             ext = v
             break
     lang = (request.query_params.get("lang") or "ar")[:2]
+    if lang not in ("ar", "en"):
+        lang = "ar"
     def run():
         from groq import Groq
         r = Groq(api_key=GROQ_KEY, timeout=30).audio.transcriptions.create(
             file=("speech." + ext, data), model=STT_MODEL, language=lang, temperature=0,
-            prompt=STT_PROMPT if lang == "ar" else None, response_format="json")
-        return (getattr(r, "text", "") or "").strip()
+            prompt=STT_PROMPT if lang == "ar" else None, response_format="verbose_json")
+        segs = getattr(r, "segments", None) or (r.get("segments") if isinstance(r, dict) else None) or []
+        keep = []
+        for sg in segs:
+            g = (lambda k, d=None: sg.get(k, d) if isinstance(sg, dict) else getattr(sg, k, d))
+            t = (g("text", "") or "").strip()
+            if not t:
+                continue
+            nsp, alp = g("no_speech_prob", 0) or 0, g("avg_logprob", 0) or 0
+            if nsp > 0.6 and alp < -0.5:   # silence or noise that Whisper turned into words
+                continue
+            if alp < -1.4:
+                continue
+            keep.append(t)
+        text = " ".join(keep).strip() if segs else (getattr(r, "text", "") or "").strip()
+        return text
     try:
         text = await asyncio.wait_for(asyncio.to_thread(run), timeout=40)
     except Exception as e:
         print("[voice] stt error:", repr(e)[:300], flush=True)
         return JSONResponse({"error": "stt_failed"}, status_code=503)
+    norm = re.sub(r"[^\w\u0600-\u06FF ]+", "", text).strip().lower()
+    if norm in HALLUCINATIONS or len(norm) < 2:
+        text = ""
+    if lang == "ar" and text and not re.search(r"[\u0600-\u06FF]", text) and len(norm) < 40:
+        text = ""   # short Latin-only text from Arabic audio is almost always a hallucination
     return {"text": text}
