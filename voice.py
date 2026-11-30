@@ -8,6 +8,9 @@ from pydantic import BaseModel
 router = APIRouter()
 GROQ_KEY = next((os.getenv(k, "").strip() for k in ("GROQ_API_KEY", "GROQ_KEY", "GROQ_API_TOKEN", "GROQ_TOKEN") if os.getenv(k, "").strip()), "")
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3")
+GEMINI_KEY = next((os.getenv(k, "").strip() for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY") if os.getenv(k, "").strip()), "")
+GEMINI_STT_MODELS = [m.strip() for m in os.getenv("GEMINI_STT_MODELS", "gemini-3.5-transcribe,gemini-3.1-flash-lite").split(",") if m.strip()]
+_gem_block = {}  # model -> time.time() until which it is skipped after a 429/503
 VOICES = {"female": "ar-QA-AmalNeural", "male": "ar-QA-MoazNeural"}
 EN_VOICES = {"female": "en-GB-SoniaNeural", "male": "en-GB-RyanNeural"}
 TTS_KEY = os.getenv("GROQ_TTS_KEY", "").strip() or GROQ_KEY  # optional separate Groq key (org that accepted the Orpheus terms)
@@ -157,9 +160,62 @@ async def tts(p: TTSPayload):
             _cache.popitem(last=False)
     return Response(audio, media_type=mime, headers={"Cache-Control": "no-store", "X-Spoken-Text": "1", "Access-Control-Expose-Headers": "X-Voice"} | {"X-Voice": ("orpheus-" + ORPHEUS_VOICES[g]) if use_orpheus else voice})
 
+GEM_STT_PROMPT = ("اكتب نص هذا التسجيل الصوتي حرفياً كما قيل، بنفس لهجة المتحدث (مصرية أو خليجية أو قطرية أو شامية) وبالحروف العربية. "
+                  "الكلمات الإنجليزية المنطوقة اكتبها بالإنجليزية. المحادثة مع متجر هدايا وطباعة في قطر (بوكسات هدايا، أكواب بالاسم، توزيعات، أكريليك). "
+                  "لا تترجم ولا تضف شرحاً ولا تعليقاً. إذا لم يوجد كلام واضح أعد نصاً فارغاً.")
+_FILLERS = re.compile(r"(?:(?<=\s)|^)(?:ا{2,}|ام+|اه+|ايه+|ممم+|هه+|اممم+)(?=\s|$)")
+
+def _gem_mime(ext: str) -> str:
+    return {"mp4": "audio/mp4", "m4a": "audio/mp4", "webm": "audio/webm", "ogg": "audio/ogg", "wav": "audio/wav", "mp3": "audio/mp3"}.get(ext, "audio/mp4")
+
+def _gemini_stt(data: bytes, ext: str, model: str) -> str:
+    import base64, httpx
+    body = {"contents": [{"parts": [{"text": GEM_STT_PROMPT}, {"inlineData": {"mimeType": _gem_mime(ext), "data": base64.b64encode(data).decode()}}]}],
+            "generationConfig": {"temperature": 0}}
+    r = httpx.post("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model, json=body, timeout=25,
+                   headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"})
+    if r.status_code in (429, 500, 503):
+        _gem_block[model] = time.time() + (60 if r.status_code == 429 else 20)
+    if r.status_code != 200:
+        raise RuntimeError("gemini %s %s" % (r.status_code, r.text[:160]))
+    parts = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+    return " ".join((p.get("text") or "") for p in parts).strip()
+
+def _whisper(data: bytes, ext: str, lang: str) -> str:
+    from groq import Groq
+    # no prompt: on Egyptian/Gulf speech the prompt made Whisper truncate or loop
+    r = Groq(api_key=GROQ_KEY, timeout=30).audio.transcriptions.create(
+        file=("speech." + ext, data), model=STT_MODEL, language=lang, temperature=0, response_format="verbose_json")
+    segs = getattr(r, "segments", None) or (r.get("segments") if isinstance(r, dict) else None) or []
+    keep = []
+    for sg in segs:
+        g = (lambda k, d=None: sg.get(k, d) if isinstance(sg, dict) else getattr(sg, k, d))
+        t = (g("text", "") or "").strip()
+        if not t:
+            continue
+        nsp, alp = g("no_speech_prob", 0) or 0, g("avg_logprob", 0) or 0
+        if (nsp > 0.6 and alp < -0.5) or alp < -1.4:
+            continue
+        keep.append(t)
+    return " ".join(keep).strip() if segs else (getattr(r, "text", "") or "").strip()
+
+def _stt_chain(data: bytes, ext: str, lang: str):
+    """Gemini transcription first (best on Egyptian/Gulf speech), Whisper as the safety net."""
+    if GEMINI_KEY and lang == "ar":
+        for m in GEMINI_STT_MODELS:
+            if _gem_block.get(m, 0) > time.time():
+                continue
+            try:
+                return _gemini_stt(data, ext, m), "gemini:" + m
+            except Exception as e:
+                print("[voice] gemini stt failed", m, repr(e)[:200], flush=True)
+    if GROQ_KEY:
+        return _whisper(data, ext, lang), "whisper"
+    raise RuntimeError("no stt engine")
+
 @router.post("/api/stt")
 async def stt(request: Request):
-    if not GROQ_KEY:
+    if not (GROQ_KEY or GEMINI_KEY):
         return JSONResponse({"error": "stt_not_configured"}, status_code=503)
     data = await request.body()
     if len(data) < 800:
@@ -175,34 +231,16 @@ async def stt(request: Request):
     lang = (request.query_params.get("lang") or "ar")[:2]
     if lang not in ("ar", "en"):
         lang = "ar"
-    def run():
-        from groq import Groq
-        r = Groq(api_key=GROQ_KEY, timeout=30).audio.transcriptions.create(
-            file=("speech." + ext, data), model=STT_MODEL, language=lang, temperature=0,
-            prompt=STT_PROMPT if lang == "ar" else None, response_format="verbose_json")
-        segs = getattr(r, "segments", None) or (r.get("segments") if isinstance(r, dict) else None) or []
-        keep = []
-        for sg in segs:
-            g = (lambda k, d=None: sg.get(k, d) if isinstance(sg, dict) else getattr(sg, k, d))
-            t = (g("text", "") or "").strip()
-            if not t:
-                continue
-            nsp, alp = g("no_speech_prob", 0) or 0, g("avg_logprob", 0) or 0
-            if nsp > 0.6 and alp < -0.5:   # silence or noise that Whisper turned into words
-                continue
-            if alp < -1.4:
-                continue
-            keep.append(t)
-        text = " ".join(keep).strip() if segs else (getattr(r, "text", "") or "").strip()
-        return text
     try:
-        text = await asyncio.wait_for(asyncio.to_thread(run), timeout=40)
+        text, engine = await asyncio.wait_for(asyncio.to_thread(_stt_chain, data, ext, lang), timeout=45)
     except Exception as e:
         print("[voice] stt error:", repr(e)[:300], flush=True)
         return JSONResponse({"error": "stt_failed"}, status_code=503)
+    text = _FILLERS.sub(" ", text or "")
+    text = re.sub(r"\s+", " ", text).strip()
     norm = re.sub(r"[^\w\u0600-\u06FF ]+", "", text).strip().lower()
     if norm in HALLUCINATIONS or len(norm) < 2:
         text = ""
     if lang == "ar" and text and not re.search(r"[\u0600-\u06FF]", text) and len(norm) < 40:
-        text = ""   # short Latin-only text from Arabic audio is almost always a hallucination
-    return {"text": text}
+        text = ""
+    return {"text": text, "engine": engine}
