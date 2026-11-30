@@ -32,6 +32,12 @@ app = FastAPI(title="Al Asayel AI Agent (Philia V32.2 / ALF V4.3 engine)", versi
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False,
                    allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["*"])
 
+try:
+    from voice import router as _voice_router
+    app.include_router(_voice_router)
+except Exception as _e:
+    print("[voice] disabled:", repr(_e), flush=True)
+
 # Al Asayel-specific knowledge. The LLM remains the conversational brain.
 ROUTES = {
   "home":"/", "about":"/pages/about", "contact":"/pages/contact",
